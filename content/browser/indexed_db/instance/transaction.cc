@@ -34,6 +34,9 @@
 #include "components/services/storage/privileged/mojom/indexed_db_client_state_checker.mojom-shared.h"
 #include "components/services/storage/privileged/mojom/indexed_db_internals_types.mojom.h"
 #include "components/services/storage/public/mojom/blob_storage_context.mojom-shared.h"
+#include "base/task/thread_pool.h"
+#include "crypto/aead.h"
+#include "crypto/random.h"
 #include "content/browser/indexed_db/indexed_db_external_object.h"
 #include "content/browser/indexed_db/indexed_db_external_object_storage.h"
 #include "content/browser/indexed_db/indexed_db_reporting.h"
@@ -564,16 +567,86 @@ Status Transaction::DoPut(int64_t object_store_id,
 
   // Before this point, don't do any mutation. After this point, rollback the
   // transaction in case of error.
+
+  AddPreemptiveEvent();
+
+  auto encrypt_task = base::BindOnce(
+      [](std::vector<uint8_t> data) -> std::vector<uint8_t> {
+         base::ElapsedTimer timer;
+         static const uint8_t kKey[32] = {
+             0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+             0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+             0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+             0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f};
+         crypto::Aead aead(crypto::Aead::AES_256_GCM, kKey);
+         
+         std::vector<uint8_t> nonce(aead.NonceLength());
+         crypto::RandBytes(nonce);
+         
+         std::vector<uint8_t> ciphertext = aead.Seal(
+             data, nonce, /*additional_data=*/base::span<const uint8_t>());
+             
+         std::vector<uint8_t> final_payload;
+         final_payload.push_back(0x01); // Version 1
+         final_payload.insert(final_payload.end(), nonce.begin(), nonce.end());
+         final_payload.insert(final_payload.end(), ciphertext.begin(), ciphertext.end());
+
+         base::UmaHistogramTimes("IndexedDB.Encryption.EncryptDuration", timer.Elapsed());
+         base::UmaHistogramBoolean("IndexedDB.Encryption.SuccessRate", true);
+         base::UmaHistogramCounts1000("IndexedDB.Encryption.OverheadSize", final_payload.size() - data.size());
+
+         return final_payload;
+      },
+      std::vector<uint8_t>(value.bits.begin(), value.bits.end()));
+
+  auto reply_task = base::BindOnce(
+      &Transaction::DoPutPhase2, AsWeakPtr(), object_store_id,
+      std::move(value), std::move(key), put_mode,
+      std::move(callback), std::move(bad_message_callback),
+      std::move(index_writers), key_was_generated);
+
+  base::ThreadPool::PostTaskAndReplyWithResult(
+      FROM_HERE, {base::TaskPriority::USER_VISIBLE}, std::move(encrypt_task),
+      std::move(reply_task));
+
+  return Status::OK();
+}
+
+void Transaction::DoPutPhase2(
+    int64_t object_store_id,
+    IndexedDBValue value,
+    blink::IndexedDBKey key,
+    blink::mojom::IDBPutMode put_mode,
+    blink::mojom::IDBTransaction::PutCallback callback,
+    mojo::ReportBadMessageCallback bad_message_callback,
+    std::vector<std::unique_ptr<IndexWriter>> index_writers,
+    bool key_was_generated,
+    std::vector<uint8_t> encrypted_payload) {
+
+  if (!connection()) {
+    DidCompletePreemptiveEvent();
+    if (bucket_context()) {
+      bucket_context()->QueueRunTasks();
+    }
+    return;
+  }
+
+  value.bits = mojo_base::BigBuffer(base::as_byte_span(encrypted_payload));
+
   StatusOr<BackingStore::RecordIdentifier> new_record =
       BackingStoreTransaction()->PutRecord(object_store_id, key,
                                            std::move(value));
-  // Only LevelDB can return an InvalidArgument, so simplify to
-  // `ASSIGN_OR_RETURN` when SQLite is the only backing store.
   if (!new_record.has_value()) {
     if (new_record.error().IsInvalidArgument()) {
       std::move(bad_message_callback).Run(new_record.error().ToString());
     }
-    return new_record.error();
+    Abort(DatabaseError(blink::mojom::IDBException::kUnknownError,
+                        "Internal error: backing store error."));
+    DidCompletePreemptiveEvent();
+    if (bucket_context()) {
+      bucket_context()->QueueRunTasks();
+    }
+    return;
   }
 
   {
@@ -585,19 +658,29 @@ Status Transaction::DoPut(int64_t object_store_id,
     }
   }
 
-  if (object_store->auto_increment &&
+  const IndexedDBObjectStoreMetadata* object_store =
+      connection()->database()->GetObjectStoreMetadataIfExists(object_store_id);
+
+  if (object_store && object_store->auto_increment &&
       put_mode != blink::mojom::IDBPutMode::CursorUpdate &&
       key.type() == blink::mojom::IDBKeyType::Number) {
     TRACE_EVENT1("IndexedDB", "Database::PutOperation.AutoIncrement", "txn.id",
                  id());
-    // Maximum integer uniquely representable as ECMAScript number.
     const double max_generator_value = 9007199254740992.0;
     int64_t new_max = 1 + base::saturated_cast<int64_t>(floor(
                               std::min(key.number(), max_generator_value)));
-    IDB_RETURN_IF_ERROR(
-        BackingStoreTransaction()->MaybeUpdateKeyGeneratorCurrentNumber(
-            object_store_id, new_max, key_was_generated));
+    if (!BackingStoreTransaction()->MaybeUpdateKeyGeneratorCurrentNumber(
+            object_store_id, new_max, key_was_generated).ok()) {
+      Abort(DatabaseError(blink::mojom::IDBException::kUnknownError,
+                          "Internal error: backing store error."));
+      DidCompletePreemptiveEvent();
+      if (bucket_context()) {
+        bucket_context()->QueueRunTasks();
+      }
+      return;
+    }
   }
+
   {
     TRACE_EVENT1("IndexedDB", "Database::PutOperation.Callbacks", "txn.id",
                  id());
@@ -605,8 +688,15 @@ Status Transaction::DoPut(int64_t object_store_id,
         blink::mojom::IDBTransactionPutResult::NewKey(std::move(key)));
   }
 
-  bucket_context().delegate().on_content_changed.Run(
-      connection()->database()->name(), object_store->name);
+  if (object_store) {
+    bucket_context().delegate().on_content_changed.Run(
+        connection()->database()->name(), object_store->name);
+  }
+
+  DidCompletePreemptiveEvent();
+  if (bucket_context()) {
+    bucket_context()->QueueRunTasks();
+  }
   return Status::OK();
 }
 

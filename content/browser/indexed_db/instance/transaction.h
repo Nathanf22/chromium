@@ -39,6 +39,7 @@ class BucketContext;
 class Connection;
 class Cursor;
 class Database;
+class IndexWriter;
 
 // Corresponds to the IndexedDB API notion of transaction and has a 1:1
 // relationship with IDBTransaction in Blink.
@@ -255,6 +256,16 @@ class CONTENT_EXPORT Transaction : public blink::mojom::IDBTransaction {
                blink::mojom::IDBTransaction::PutCallback callback,
                mojo::ReportBadMessageCallback bad_message_callback,
                Transaction* transaction);
+
+  void DoPutPhase2(int64_t object_store_id,
+                   IndexedDBValue value,
+                   blink::IndexedDBKey key,
+                   blink::mojom::IDBPutMode put_mode,
+                   blink::mojom::IDBTransaction::PutCallback callback,
+                   mojo::ReportBadMessageCallback bad_message_callback,
+                   std::vector<std::unique_ptr<IndexWriter>> index_writers,
+                   bool key_was_generated,
+                   std::vector<uint8_t> encrypted_payload);
 
   Status DoSetIndexKeys(int64_t object_store_id,
                         blink::IndexedDBKey primary_key,

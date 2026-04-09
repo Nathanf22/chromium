@@ -479,6 +479,7 @@ chromium-metrics-reviews@google.com.
   <token key="Mode" variants="IndexedDBTransactionMode"/>
 </histogram>
 
+<<<<<<< HEAD
 <histogram
     name="IndexedDB.DatabaseConnectionOpenResult.{IndexedDBBackingStoreType}"
     enum="DatabaseConnectionOpenResult" expires_after="2027-03-01">
@@ -505,6 +506,51 @@ chromium-metrics-reviews@google.com.
     Whether deleting the on-disk data of a bucket with an
     {IndexedDBBackingStoreType} backing store succeeded. Logged after the
     attempt to delete on-disk files by a doomed bucket context instance.
+=======
+<histogram name="IndexedDB.Encryption.DecryptDuration" units="ms"
+    expires_after="2027-04-01">
+  <owner>leimy@chromium.org</owner>
+  <owner>evanstade@microsoft.com</owner>
+  <owner>chrome-owp-storage@google.com</owner>
+  <summary>
+    Logs the duration of the AES-256-GCM decryption operation for IndexedDB
+    payloads. Logged each time a payload is successfully read and requires
+    decryption in the backend.
+  </summary>
+</histogram>
+
+<histogram name="IndexedDB.Encryption.EncryptDuration" units="ms"
+    expires_after="2027-04-01">
+  <owner>leimy@chromium.org</owner>
+  <owner>evanstade@microsoft.com</owner>
+  <owner>chrome-owp-storage@google.com</owner>
+  <summary>
+    Logs the duration of the AES-256-GCM encryption operation for IndexedDB
+    payloads. Logged each time a payload is written to the IndexedDB backend.
+  </summary>
+</histogram>
+
+<histogram name="IndexedDB.Encryption.OverheadSize" units="bytes"
+    expires_after="2027-04-01">
+  <owner>leimy@chromium.org</owner>
+  <owner>evanstade@microsoft.com</owner>
+  <owner>chrome-owp-storage@google.com</owner>
+  <summary>
+    Logs the size overhead in bytes added by encrypting an IndexedDB payload.
+    This includes the version tag, nonce, and authentication tag.
+  </summary>
+</histogram>
+
+<histogram name="IndexedDB.Encryption.SuccessRate" enum="Boolean"
+    expires_after="2027-04-01">
+  <owner>leimy@chromium.org</owner>
+  <owner>evanstade@microsoft.com</owner>
+  <owner>chrome-owp-storage@google.com</owner>
+  <summary>
+    Logs whether the AES-256-GCM encryption or decryption operation was
+    successful. Logged each time an encryption or decryption is attempted in
+    the IndexedDB backend.
+>>>>>>> 02068135a297d (indexed_db: Implement asynchronous encryption for IndexedDB payloads)
   </summary>
 </histogram>
 

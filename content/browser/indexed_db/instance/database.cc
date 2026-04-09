@@ -27,6 +27,12 @@
 #include "base/trace_event/trace_event.h"
 #include "base/types/expected_macros.h"
 #include "base/unguessable_token.h"
+#include "base/task/thread_pool.h"
+#include "base/timer/elapsed_timer.h"
+#include "crypto/aead.h"
+#include "crypto/random.h"
+#include "base/metrics/histogram_functions.h"
+#include "base/metrics/histogram_macros.h"
 #include "components/services/storage/indexed_db/locks/partitioned_lock_id.h"
 #include "components/services/storage/indexed_db/locks/partitioned_lock_manager.h"
 #include "components/services/storage/privileged/mojom/indexed_db_client_state_checker.mojom.h"
@@ -508,6 +514,37 @@ Status Database::GetOperation(int64_t object_store_id,
       key_path = object_store_metadata.key_path;
     }
 
+    if (value.bits.size() > 13 && value.bits.data()[0] == 0x01) {
+      transaction->AddPreemptiveEvent();
+      auto decrypt_task = base::BindOnce(
+          [](std::vector<uint8_t> data) -> std::optional<std::vector<uint8_t>> {
+            base::ElapsedTimer timer;
+            static const uint8_t kKey[32] = {
+                0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+                0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+                0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+                0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f};
+            crypto::Aead aead(crypto::Aead::AES_256_GCM, kKey);
+            
+            base::span<const uint8_t> nonce = base::span(data).subspan(1u, aead.NonceLength());
+            base::span<const uint8_t> ciphertext = base::span(data).subspan(1u + aead.NonceLength());
+            auto decrypted = aead.Open(ciphertext, nonce, base::span<const uint8_t>());
+            base::UmaHistogramTimes("IndexedDB.Encryption.DecryptDuration", timer.Elapsed());
+            return decrypted;
+          },
+          std::vector<uint8_t>(value.bits.begin(), value.bits.end()));
+      
+      auto reply_task = base::BindOnce(
+          &Database::GetOperationPhase2, AsWeakPtr(), std::move(callback),
+          transaction->AsWeakPtr(), std::move(value), std::move(primary_key),
+          std::move(key_path));
+
+      base::ThreadPool::PostTaskAndReplyWithResult(
+          FROM_HERE, {base::TaskPriority::USER_VISIBLE}, std::move(decrypt_task),
+          std::move(reply_task));
+      return Status::OK();
+    }
+
     blink::mojom::IDBReturnValuePtr mojo_value =
         ConvertValueToReturnValue(*transaction, std::move(value),
                                   std::move(primary_key), std::move(key_path));
@@ -567,12 +604,80 @@ Status Database::GetOperation(int64_t object_store_id,
     key_path_return = object_store_metadata.key_path;
   }
 
+  if (value.bits.size() > 13 && value.bits.data()[0] == 0x01) {
+    transaction->AddPreemptiveEvent();
+    auto decrypt_task = base::BindOnce(
+        [](std::vector<uint8_t> data) -> std::optional<std::vector<uint8_t>> {
+          base::ElapsedTimer timer;
+          static const uint8_t kKey[32] = {
+              0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+              0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+              0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+              0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f};
+          crypto::Aead aead(crypto::Aead::AES_256_GCM, kKey);
+          
+          base::span<const uint8_t> nonce = base::span(data).subspan(1u, aead.NonceLength());
+          base::span<const uint8_t> ciphertext = base::span(data).subspan(1u + aead.NonceLength());
+          auto decrypted = aead.Open(ciphertext, nonce, base::span<const uint8_t>());
+          base::UmaHistogramTimes("IndexedDB.Encryption.DecryptDuration", timer.Elapsed());
+          return decrypted;
+        },
+        std::vector<uint8_t>(value.bits.begin(), value.bits.end()));
+    
+    auto reply_task = base::BindOnce(
+        &Database::GetOperationPhase2, AsWeakPtr(), std::move(callback),
+        transaction->AsWeakPtr(), std::move(value), std::move(primary_key_return),
+        std::move(key_path_return));
+
+    base::ThreadPool::PostTaskAndReplyWithResult(
+        FROM_HERE, {base::TaskPriority::USER_VISIBLE}, std::move(decrypt_task),
+        std::move(reply_task));
+    return Status::OK();
+  }
+
   blink::mojom::IDBReturnValuePtr mojo_value = ConvertValueToReturnValue(
       *transaction, std::move(value), std::move(primary_key_return),
       std::move(key_path_return));
   std::move(callback).Run(
       blink::mojom::IDBDatabaseGetResult::NewValue(std::move(mojo_value)));
   return Status::OK();
+}
+
+void Database::GetOperationPhase2(
+    blink::mojom::IDBDatabase::GetCallback callback,
+    base::WeakPtr<Transaction> transaction,
+    IndexedDBValue value,
+    blink::IndexedDBKey primary_key,
+    blink::IndexedDBKeyPath key_path,
+    std::optional<std::vector<uint8_t>> decrypted_bits) {
+  if (!transaction) {
+    return;
+  }
+  
+  if (!decrypted_bits) {
+    std::move(callback).Run(
+        blink::mojom::IDBDatabaseGetResult::NewErrorResult(CreateIDBErrorPtr(
+            blink::mojom::IDBException::kUnknownError,
+            "Corruption detected, decryption failed", transaction.get())));
+    transaction->DidCompletePreemptiveEvent();
+    if (transaction->bucket_context()) {
+      transaction->bucket_context()->QueueRunTasks();
+    }
+    return;
+  }
+
+  value.bits = mojo_base::BigBuffer(base::as_byte_span(*decrypted_bits));
+
+  blink::mojom::IDBReturnValuePtr mojo_value =
+      ConvertValueToReturnValue(*transaction, std::move(value),
+                                std::move(primary_key), std::move(key_path));
+  std::move(callback).Run(
+      blink::mojom::IDBDatabaseGetResult::NewValue(std::move(mojo_value)));
+      
+  transaction->DidCompletePreemptiveEvent();
+  if (transaction->bucket_context()) {
+    transaction->bucket_context()->QueueRunTasks();
+  }
 }
 
 Transaction::Operation Database::CreateGetAllOperation(

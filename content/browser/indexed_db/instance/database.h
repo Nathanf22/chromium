@@ -131,6 +131,13 @@ class CONTENT_EXPORT Database {
                       blink::mojom::IDBDatabase::GetCallback callback,
                       Transaction* transaction);
 
+  void GetOperationPhase2(blink::mojom::IDBDatabase::GetCallback callback,
+                          base::WeakPtr<Transaction> transaction,
+                          IndexedDBValue value,
+                          blink::IndexedDBKey primary_key,
+                          blink::IndexedDBKeyPath key_path,
+                          std::optional<std::vector<uint8_t>> decrypted_bits);
+
   struct OpenCursorOperationParams {
     OpenCursorOperationParams();
 
