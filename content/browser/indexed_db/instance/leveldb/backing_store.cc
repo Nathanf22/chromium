@@ -78,6 +78,8 @@
 #include "content/browser/indexed_db/instance/leveldb/cleanup_scheduler.h"
 #include "content/browser/indexed_db/instance/leveldb/compaction_task.h"
 #include "content/browser/indexed_db/instance/leveldb/tombstone_sweeper.h"
+#include "content/browser/indexed_db/instance/encrypted_bplus_tree.h"
+#include "content/browser/indexed_db/instance/bplus_tree_cursor.h"
 #include "content/browser/indexed_db/mock_browsertest_indexed_db_class_factory.h"
 #include "content/browser/indexed_db/status.h"
 #include "mojo/public/cpp/bindings/pending_remote.h"
@@ -2245,8 +2247,19 @@ StatusOr<IndexedDBValue> BackingStore::Transaction::GetRecord(
   }
   TransactionalLevelDBTransaction* leveldb_transaction = transaction();
 
+  blink::IndexedDBKey db_key_to_use = key;
+  if (key.type() == blink::mojom::IDBKeyType::String || 
+      key.type() == blink::mojom::IDBKeyType::Array) {
+    EncryptedBPlusTree bplus_tree(leveldb_transaction, database_id(), object_store_id);
+    std::optional<SurrogateID> maybe_surrogate = bplus_tree.Search(key);
+    if (!maybe_surrogate.has_value()) {
+      return IndexedDBValue();
+    }
+    db_key_to_use = blink::IndexedDBKey(static_cast<double>(*maybe_surrogate), blink::mojom::IDBKeyType::Number);
+  }
+
   const std::string leveldb_key =
-      ObjectStoreDataKey::Encode(database_id(), object_store_id, key);
+      ObjectStoreDataKey::Encode(database_id(), object_store_id, db_key_to_use);
   std::string data;
 
   IndexedDBValue record;
@@ -2345,8 +2358,25 @@ StatusOr<BackingStore::RecordIdentifier> BackingStore::Transaction::PutRecord(
     return base::unexpected(s);
   }
   DCHECK_GE(version, 0);
+
+  blink::IndexedDBKey db_key_to_use = key;
+  if (key.type() == blink::mojom::IDBKeyType::String || 
+      key.type() == blink::mojom::IDBKeyType::Array) {
+    EncryptedBPlusTree bplus_tree(leveldb_transaction, database_id(), object_store_id);
+    std::optional<SurrogateID> maybe_surrogate = bplus_tree.Search(key);
+    SurrogateID surrogate_id;
+    if (maybe_surrogate.has_value()) {
+      surrogate_id = *maybe_surrogate;
+    } else {
+      static SurrogateID next_surrogate_id = 1000000;
+      surrogate_id = next_surrogate_id++;
+      bplus_tree.Insert(key, surrogate_id);
+    }
+    db_key_to_use = blink::IndexedDBKey(static_cast<double>(surrogate_id), blink::mojom::IDBKeyType::Number);
+  }
+
   const std::string object_store_data_key =
-      ObjectStoreDataKey::Encode(database_id(), object_store_id, key);
+      ObjectStoreDataKey::Encode(database_id(), object_store_id, db_key_to_use);
 
   std::string v;
   EncodeVarInt(version, &v);
@@ -2368,7 +2398,7 @@ StatusOr<BackingStore::RecordIdentifier> BackingStore::Transaction::PutRecord(
   }
 
   const std::string exists_entry_key =
-      ExistsEntryKey::Encode(database_id(), object_store_id, key);
+      ExistsEntryKey::Encode(database_id(), object_store_id, db_key_to_use);
   std::string version_encoded;
   EncodeInt(version, &version_encoded);
   s = leveldb_transaction->Put(exists_entry_key, &version_encoded);
@@ -2376,7 +2406,7 @@ StatusOr<BackingStore::RecordIdentifier> BackingStore::Transaction::PutRecord(
     return base::unexpected(s);
   }
 
-  return CreateRecordIdentifier(key, version);
+  return CreateRecordIdentifier(db_key_to_use, version);
 }
 
 Status BackingStore::Transaction::ClearObjectStore(int64_t object_store_id) {
@@ -3028,8 +3058,24 @@ Status BackingStore::Transaction::PutIndexDataForRecord(
     return InvalidDBKeyStatus();
   }
 
+  blink::IndexedDBKey index_key_to_use = key;
+  if (key.type() == blink::mojom::IDBKeyType::String || 
+      key.type() == blink::mojom::IDBKeyType::Array) {
+    EncryptedBPlusTree bplus_tree(transaction(), database_id(), object_store_id);
+    std::optional<SurrogateID> maybe_surrogate = bplus_tree.Search(key);
+    SurrogateID surrogate_id;
+    if (maybe_surrogate.has_value()) {
+      surrogate_id = *maybe_surrogate;
+    } else {
+      static SurrogateID next_surrogate_id = 9000000; // Distinct offset
+      surrogate_id = next_surrogate_id++;
+      bplus_tree.Insert(key, surrogate_id);
+    }
+    index_key_to_use = blink::IndexedDBKey(static_cast<double>(surrogate_id), blink::mojom::IDBKeyType::Number);
+  }
+
   std::string encoded_key;
-  EncodeIDBKey(key, &encoded_key);
+  EncodeIDBKey(index_key_to_use, &encoded_key);
 
   const std::string& encoded_primary_key = record_identifier.data;
   const std::string index_data_key =
@@ -4034,6 +4080,13 @@ BackingStore::Transaction::OpenObjectStoreCursor(
   TRACE_EVENT0("IndexedDB", "BackingStore::OpenObjectStoreCursor");
 
   TransactionalLevelDBTransaction* leveldb_transaction = transaction();
+
+  if (range.lower().type() == blink::mojom::IDBKeyType::String || 
+      range.lower().type() == blink::mojom::IDBKeyType::Array) {
+    auto bplus_tree = std::make_unique<EncryptedBPlusTree>(leveldb_transaction, database_id(), object_store_id);
+    return std::make_unique<BPlusTreeCursor>(std::move(bplus_tree), direction, range);
+  }
+
   BackingStore::Cursor::CursorOptions cursor_options;
   cursor_options.mode = mode();
   // TODO(cmumford): Handle this error (crbug.com/363397)
@@ -4105,6 +4158,13 @@ BackingStore::Transaction::OpenIndexCursor(
   TRACE_EVENT0("IndexedDB", "BackingStore::OpenIndexCursor");
 
   TransactionalLevelDBTransaction* leveldb_transaction = transaction();
+
+  if (range.lower().type() == blink::mojom::IDBKeyType::String || 
+      range.lower().type() == blink::mojom::IDBKeyType::Array) {
+    auto bplus_tree = std::make_unique<EncryptedBPlusTree>(leveldb_transaction, database_id(), object_store_id);
+    return std::make_unique<BPlusTreeCursor>(std::move(bplus_tree), direction, range);
+  }
+
   BackingStore::Cursor::CursorOptions cursor_options;
   cursor_options.mode = mode();
   Status s;

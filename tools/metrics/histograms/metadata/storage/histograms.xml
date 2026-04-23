@@ -479,7 +479,7 @@ chromium-metrics-reviews@google.com.
   <token key="Mode" variants="IndexedDBTransactionMode"/>
 </histogram>
 
-<<<<<<< HEAD
+
 <histogram
     name="IndexedDB.DatabaseConnectionOpenResult.{IndexedDBBackingStoreType}"
     enum="DatabaseConnectionOpenResult" expires_after="2027-03-01">
@@ -506,7 +506,7 @@ chromium-metrics-reviews@google.com.
     Whether deleting the on-disk data of a bucket with an
     {IndexedDBBackingStoreType} backing store succeeded. Logged after the
     attempt to delete on-disk files by a doomed bucket context instance.
-=======
+
 <histogram name="IndexedDB.Encryption.DecryptDuration" units="ms"
     expires_after="2027-04-01">
   <owner>leimy@chromium.org</owner>
@@ -550,7 +550,7 @@ chromium-metrics-reviews@google.com.
     Logs whether the AES-256-GCM encryption or decryption operation was
     successful. Logged each time an encryption or decryption is attempted in
     the IndexedDB backend.
->>>>>>> 02068135a297d (indexed_db: Implement asynchronous encryption for IndexedDB payloads)
+
   </summary>
 </histogram>
 
